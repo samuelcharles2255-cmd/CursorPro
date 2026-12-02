@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { User } from "@/types";
-import { loginWithEmail, fetchCurrentUser, refreshAccessToken } from "@/lib/api";
+import { loginWithEmail, fetchCurrentUser, refreshAccessToken, isLocalhostBackendOnRemoteOrigin } from "@/lib/api";
 
 interface AuthContextType {
   user: User | null;
@@ -69,25 +69,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginAsDemo = async (role: "seller" | "buyer" = "seller") => {
     const email = role === "seller" ? "seller@atrium.market" : "buyer@atrium.market";
     const password = "Password123!";
+    const fallbackUser: User = {
+      id: role === "seller" ? 1 : 2,
+      email,
+      username: role === "seller" ? "lumina_tech" : "juma_salim",
+      name: role === "seller" ? "Lumina Luxury Tech & Goods" : "Juma Salim",
+      phone_number: role === "seller" ? "+255755123456" : "+255712345678",
+      is_seller: role === "seller",
+    };
+
+    if (isLocalhostBackendOnRemoteOrigin()) {
+      login("demo_token", fallbackUser);
+      return;
+    }
+
     try {
       const data = await loginWithEmail(email, password);
       login(data.tokens.access, data.user, data.tokens.refresh);
     } catch (err) {
       console.warn("Demo login error, falling back locally:", err);
-      const fallbackUser: User = {
-        id: role === "seller" ? 1 : 2,
-        email,
-        username: role === "seller" ? "lumina_tech" : "juma_salim",
-        name: role === "seller" ? "Lumina Luxury Tech & Goods" : "Juma Salim",
-        phone_number: role === "seller" ? "+255755123456" : "+255712345678",
-        is_seller: role === "seller",
-      };
       login("demo_token", fallbackUser);
     }
   };
 
   const refreshUser = async () => {
-    if (!token) return;
+    if (!token || token === "demo_token" || token === "jwt_phone_auth_token") return;
+    if (isLocalhostBackendOnRemoteOrigin()) return;
     try {
       const current = await fetchCurrentUser(token);
       setUser(current);

@@ -98,9 +98,12 @@ export default function CreateListingPage() {
     setIsSubmitting(true);
     setErrorMsg(null);
 
+    const isPlaceholder = (t: string | null) =>
+      !t || t === "demo_token" || t === "jwt_phone_auth_token";
+
     let activeToken = token;
-    if (!activeToken) {
-      // Auto-connect demo merchant credentials if user creates listing without manual login
+    if (isPlaceholder(activeToken)) {
+      // Auto-connect demo merchant credentials if user creates listing without a real JWT
       try {
         await loginAsDemo("seller");
         activeToken = localStorage.getItem("atrium_token");
@@ -127,11 +130,17 @@ export default function CreateListingPage() {
 
       const result = await createListing(payload, activeToken || undefined);
 
-      // Upload selected high-resolution images
-      if (selectedFiles.length > 0 && activeToken && result?.id) {
+      // Upload selected high-resolution images (or attach locally in offline/demo mode)
+      if (selectedFiles.length > 0 && result?.id) {
         for (let i = 0; i < selectedFiles.length; i++) {
           try {
-            await uploadListingImage(result.id, selectedFiles[i], i === 0, activeToken);
+            await uploadListingImage(
+              result.id,
+              selectedFiles[i],
+              i === 0,
+              activeToken || undefined,
+              i
+            );
           } catch (uploadErr) {
             console.warn(`Image #${i + 1} upload notice:`, uploadErr);
           }

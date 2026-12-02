@@ -90,12 +90,12 @@ class ListingCreateUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Listing
         fields = [
-            "id", "title", "description", "price", "is_negotiable",
+            "id", "title", "slug", "description", "price", "is_negotiable",
             "category", "subcategory", "condition", "status",
             "region", "district", "ward", "street_address",
             "pickup_available", "delivery_available", "attributes_data"
         ]
-        read_only_fields = ["id"]
+        read_only_fields = ["id", "slug"]
 
     def validate_price(self, value):
         if value <= Decimal("0.00"):
@@ -115,7 +115,11 @@ class ListingCreateUpdateSerializer(serializers.ModelSerializer):
                 name = item.get("name")
                 val = item.get("value")
                 if name and val:
-                    ListingAttribute.objects.create(listing=listing, name=name, value=val)
+                    ListingAttribute.objects.update_or_create(
+                        listing=listing,
+                        name=name,
+                        defaults={"value": val},
+                    )
 
         return listing
 
@@ -130,7 +134,11 @@ class ListingCreateUpdateSerializer(serializers.ModelSerializer):
                 name = item.get("name")
                 val = item.get("value")
                 if name and val:
-                    ListingAttribute.objects.create(listing=listing, name=name, value=val)
+                    ListingAttribute.objects.update_or_create(
+                        listing=listing,
+                        name=name,
+                        defaults={"value": val},
+                    )
 
         return listing
 

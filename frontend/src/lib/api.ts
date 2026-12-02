@@ -1,6 +1,184 @@
-import { Category, Listing, Job, User, Conversation, ChatMessage, Order, JobApplication, SavedJob } from "@/types";
+import { Category, Listing, ListingImage, Job, User, Conversation, ChatMessage, Order, JobApplication, SavedJob } from "@/types";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const RAW_API_URL = (process.env.NEXT_PUBLIC_API_URL || "").trim().replace(/\/+$/, "");
+const API_BASE = RAW_API_URL || "http://127.0.0.1:8000";
+const LOCAL_LISTINGS_KEY = "atrium_local_listings";
+
+export function isLocalhostBackendOnRemoteOrigin(): boolean {
+  if (typeof window === "undefined") return false;
+  const pageHost = window.location.hostname;
+  const isPageLocal = pageHost === "localhost" || pageHost === "127.0.0.1";
+  const isApiLocal = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(API_BASE);
+  return !isPageLocal && isApiLocal;
+}
+
+function isNetworkFetchError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === "TypeError" ||
+    /failed to fetch|networkerror|load failed|fetch failed/i.test(err.message)
+  );
+}
+
+function isPlaceholderToken(token?: string | null): boolean {
+  return !token || token === "demo_token" || token === "jwt_phone_auth_token";
+}
+
+function getLocalListings(): Listing[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(LOCAL_LISTINGS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalListings(items: Listing[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(LOCAL_LISTINGS_KEY, JSON.stringify(items));
+  } catch {
+    // Retry without inline image payloads on older entries if storage quota is tight
+    try {
+      const compact = items.map((item, idx) =>
+        idx === 0 ? item : { ...item, images: [] }
+      );
+      localStorage.setItem(LOCAL_LISTINGS_KEY, JSON.stringify(compact));
+    } catch {
+      console.warn("Unable to persist local listings to storage.");
+    }
+  }
+}
+
+function filterFallbackListings(
+  items: Listing[],
+  params: Record<string, string | number | undefined>
+): Listing[] {
+  let filtered = [...items];
+  if (params.search) {
+    const q = String(params.search).toLowerCase();
+    filtered = filtered.filter(
+      (i) =>
+        i.title.toLowerCase().includes(q) ||
+        i.description?.toLowerCase().includes(q) ||
+        i.ward?.toLowerCase().includes(q) ||
+        i.district?.toLowerCase().includes(q)
+    );
+  }
+  if (params.category) {
+    filtered = filtered.filter(
+      (i) => String(i.category) === String(params.category) || i.category_slug === params.category
+    );
+  }
+  if (params.condition) {
+    filtered = filtered.filter(
+      (i) => i.condition.toLowerCase() === String(params.condition).toLowerCase()
+    );
+  }
+  return filtered;
+}
+
+function slugifyTitle(title: string): string {
+  const base = title
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  return `${base || "item"}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function buildLocalListing(data: any): Listing {
+  const catId = Number(data.category) || 1;
+  const catObj = FALLBACK_CATEGORIES.find((c) => c.id === catId) || FALLBACK_CATEGORIES[0];
+
+  let sellerId = 1;
+  let sellerName = "Lumina Luxury Tech";
+  let sellerUsername = "lumina_tech";
+  let sellerPhone = "+255755123456";
+  if (typeof window !== "undefined") {
+    try {
+      const savedUser = localStorage.getItem("atrium_user");
+      if (savedUser) {
+        const parsed = JSON.parse(savedUser);
+        sellerId = parsed.id || 1;
+        sellerName = parsed.name || parsed.username || sellerName;
+        sellerUsername = parsed.username || sellerUsername;
+        sellerPhone = parsed.phone_number || sellerPhone;
+      }
+    } catch {
+      // Ignore storage read error
+    }
+  }
+
+  const listing: Listing = {
+    id: Date.now(),
+    title: String(data.title || "Untitled Listing"),
+    slug: slugifyTitle(String(data.title || "item")),
+    description: String(data.description || ""),
+    price: Number(data.price) || 0,
+    is_negotiable: Boolean(data.is_negotiable),
+    category: catId,
+    category_name: catObj?.name || "Marketplace",
+    category_slug: catObj?.slug || "electronics",
+    condition: data.condition || "LIKE_NEW",
+    status: "ACTIVE",
+    region: data.region || "Dar es Salaam",
+    district: data.district || "Kinondoni",
+    ward: data.ward || "",
+    pickup_available: data.pickup_available !== false,
+    delivery_available: data.delivery_available !== false,
+    primary_image_url: null,
+    seller_id: sellerId,
+    seller_name: sellerName,
+    seller_username: sellerUsername,
+    seller_phone: sellerPhone,
+    views_count: 1,
+    images: [],
+    attributes: Array.isArray(data.attributes_data) ? data.attributes_data : [],
+    created_at: new Date().toISOString(),
+  };
+
+  const existing = getLocalListings();
+  saveLocalListings([listing, ...existing]);
+  return listing;
+}
+
+async function fileToCompressedDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Failed to read image file"));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 900;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const ratio = Math.min(maxDim / width, maxDim / height);
+          width = Math.round(width * ratio);
+          height = Math.round(height * ratio);
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL("image/jpeg", 0.78));
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 // Fallback executive jobs for immediate display and offline assurance
 export const FALLBACK_JOBS: Job[] = [
@@ -352,13 +530,20 @@ export async function fetchListings(
   params: Record<string, string | number | undefined> = {},
   token?: string
 ): Promise<{ count: number; results: Listing[] }> {
+  const localItems = getLocalListings();
+
+  if (isLocalhostBackendOnRemoteOrigin()) {
+    const filtered = filterFallbackListings([...localItems, ...FALLBACK_LISTINGS], params);
+    return { count: filtered.length, results: filtered };
+  }
+
   const query = new URLSearchParams();
   Object.entries(params).forEach(([key, val]) => {
     if (val !== undefined && val !== "") query.set(key, String(val));
   });
 
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  if (!isPlaceholderToken(token)) headers["Authorization"] = `Bearer ${token}`;
 
   try {
     const res = await fetch(`${API_BASE}/api/listings/?${query.toString()}`, {
@@ -367,87 +552,119 @@ export async function fetchListings(
     });
     if (!res.ok) throw new Error(`HTTP error ${res.status}`);
     const data = await res.json();
-    if (Array.isArray(data)) {
-      return { count: data.length, results: data };
-    }
+    const remoteResults: Listing[] = Array.isArray(data) ? data : (data.results || []);
+    const matchingLocal = filterFallbackListings(localItems, params).filter(
+      (local) => !remoteResults.some((r) => r.id === local.id || r.slug === local.slug)
+    );
+    const merged = [...matchingLocal, ...remoteResults];
     return {
-      count: data.count || (data.results ? data.results.length : 0),
-      results: data.results || [],
+      count: (data.count ?? remoteResults.length) + matchingLocal.length,
+      results: merged,
     };
   } catch (err) {
     console.warn("Using fallback listings:", err);
-    let filtered = [...FALLBACK_LISTINGS];
-    if (params.search) {
-      const q = String(params.search).toLowerCase();
-      filtered = filtered.filter(
-        (i) => i.title.toLowerCase().includes(q) || i.description?.toLowerCase().includes(q)
-      );
-    }
-    if (params.category) {
-      filtered = filtered.filter(
-        (i) => String(i.category) === String(params.category) || i.category_slug === params.category
-      );
-    }
-    if (params.condition) {
-      filtered = filtered.filter((i) => i.condition.toLowerCase() === String(params.condition).toLowerCase());
-    }
+    const filtered = filterFallbackListings([...localItems, ...FALLBACK_LISTINGS], params);
     return { count: filtered.length, results: filtered };
   }
 }
 
 export async function fetchListingBySlug(slug: string): Promise<Listing | null> {
-  try {
-    // 1. Try direct lookup by slug or ID
-    const res = await fetch(`${API_BASE}/api/listings/${slug}/`, { cache: "no-store" });
-    if (res.ok) {
-      return await res.json();
-    }
-    // 2. Try query param filter
-    const queryRes = await fetch(`${API_BASE}/api/listings/?slug=${slug}`, { cache: "no-store" });
-    if (queryRes.ok) {
-      const data = await queryRes.json();
-      const item = Array.isArray(data) ? data[0] : (data.results && data.results[0]);
-      if (item) return item;
-    }
-  } catch (e) {
-    console.warn("fetchListingBySlug API error:", e);
+  const localMatch = getLocalListings().find((i) => i.slug === slug || String(i.id) === slug);
+  if (localMatch && isLocalhostBackendOnRemoteOrigin()) {
+    return localMatch;
   }
+
+  if (!isLocalhostBackendOnRemoteOrigin()) {
+    try {
+      // 1. Try direct lookup by slug or ID
+      const res = await fetch(`${API_BASE}/api/listings/${slug}/`, { cache: "no-store" });
+      if (res.ok) {
+        return await res.json();
+      }
+      // 2. Try query param filter
+      const queryRes = await fetch(`${API_BASE}/api/listings/?slug=${slug}`, { cache: "no-store" });
+      if (queryRes.ok) {
+        const data = await queryRes.json();
+        const item = Array.isArray(data) ? data[0] : (data.results && data.results[0]);
+        if (item) return item;
+      }
+    } catch (e) {
+      console.warn("fetchListingBySlug API error:", e);
+    }
+  }
+
+  if (localMatch) return localMatch;
   const match = FALLBACK_LISTINGS.find((i) => i.slug === slug || String(i.id) === slug);
   return match || null;
 }
 
 export async function fetchListingById(id: number | string): Promise<Listing | null> {
+  const localMatch = getLocalListings().find((i) => String(i.id) === String(id));
+  if (isLocalhostBackendOnRemoteOrigin()) {
+    return localMatch || FALLBACK_LISTINGS.find((i) => String(i.id) === String(id)) || null;
+  }
+
   try {
     const res = await fetch(`${API_BASE}/api/listings/${id}/`, { cache: "no-store" });
     if (res.ok) return await res.json();
   } catch (e) {
     console.warn("fetchListingById error:", e);
   }
-  return null;
+  return localMatch || FALLBACK_LISTINGS.find((i) => String(i.id) === String(id)) || null;
 }
 
 export async function createListing(data: any, token?: string): Promise<Listing> {
-  const res = await fetch(`${API_BASE}/api/listings/`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(data),
-  });
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.error || errorData.detail || JSON.stringify(errorData) || `Failed to create listing: ${res.status}`);
+  if (isLocalhostBackendOnRemoteOrigin()) {
+    return buildLocalListing(data);
   }
-  return await res.json();
+
+  try {
+    const res = await fetch(`${API_BASE}/api/listings/`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(!isPlaceholderToken(token) ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(data),
+    });
+    if (!res.ok) {
+      const errorData = await res.json().catch(() => ({}));
+      throw new Error(errorData.error || errorData.detail || JSON.stringify(errorData) || `Failed to create listing: ${res.status}`);
+    }
+    return await res.json();
+  } catch (err) {
+    if (isNetworkFetchError(err)) {
+      console.warn("Backend unreachable, saving listing locally:", err);
+      return buildLocalListing(data);
+    }
+    throw err;
+  }
+}
+
+function updateLocalListing(id: number | string, updater: (item: Listing) => Listing | null): Listing | null {
+  const locals = getLocalListings();
+  const idx = locals.findIndex((i) => String(i.id) === String(id));
+  if (idx === -1) return null;
+  const updated = updater(locals[idx]);
+  if (updated === null) {
+    saveLocalListings(locals.filter((_, i) => i !== idx));
+    return null;
+  }
+  locals[idx] = updated;
+  saveLocalListings(locals);
+  return updated;
 }
 
 export async function markListingSold(id: number | string, token?: string): Promise<Listing> {
+  const localUpdated = updateLocalListing(id, (item) => ({ ...item, status: "SOLD" }));
+  if (localUpdated || isLocalhostBackendOnRemoteOrigin()) {
+    if (localUpdated) return localUpdated;
+  }
   const res = await fetch(`${API_BASE}/api/listings/${id}/mark_sold/`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(!isPlaceholderToken(token) ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
   if (!res.ok) {
@@ -457,11 +674,13 @@ export async function markListingSold(id: number | string, token?: string): Prom
 }
 
 export async function renewListing(id: number | string, token?: string): Promise<Listing> {
+  const localUpdated = updateLocalListing(id, (item) => ({ ...item, status: "ACTIVE" }));
+  if (localUpdated) return localUpdated;
   const res = await fetch(`${API_BASE}/api/listings/${id}/renew/`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(!isPlaceholderToken(token) ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
   if (!res.ok) {
@@ -471,21 +690,28 @@ export async function renewListing(id: number | string, token?: string): Promise
 }
 
 export async function deleteListing(id: number | string, token?: string): Promise<boolean> {
+  const locals = getLocalListings();
+  if (locals.some((i) => String(i.id) === String(id))) {
+    updateLocalListing(id, () => null);
+    return true;
+  }
   const res = await fetch(`${API_BASE}/api/listings/${id}/`, {
     method: "DELETE",
     headers: {
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(!isPlaceholderToken(token) ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
   return res.ok || res.status === 204;
 }
 
 export async function approveListing(id: number | string, token?: string): Promise<Listing> {
+  const localUpdated = updateLocalListing(id, (item) => ({ ...item, status: "ACTIVE" }));
+  if (localUpdated) return localUpdated;
   const res = await fetch(`${API_BASE}/api/listings/${id}/approve/`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(!isPlaceholderToken(token) ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
   if (!res.ok) throw new Error(`Failed to approve listing: ${res.status}`);
@@ -493,34 +719,86 @@ export async function approveListing(id: number | string, token?: string): Promi
 }
 
 export async function rejectListing(id: number | string, token?: string): Promise<Listing> {
+  const localUpdated = updateLocalListing(id, (item) => ({ ...item, status: "REJECTED" }));
+  if (localUpdated) return localUpdated;
   const res = await fetch(`${API_BASE}/api/listings/${id}/reject/`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(!isPlaceholderToken(token) ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
   if (!res.ok) throw new Error(`Failed to reject listing: ${res.status}`);
   return await res.json();
 }
 
-export async function uploadListingImage(listingId: number, file: File, isPrimary: boolean, token?: string) {
+async function attachImageLocally(
+  listingId: number,
+  file: File,
+  isPrimary: boolean,
+  order: number
+): Promise<ListingImage | null> {
+  const dataUrl = await fileToCompressedDataUrl(file);
+  const newImg: ListingImage = {
+    id: Date.now() + order,
+    image: dataUrl,
+    is_primary: isPrimary,
+    order,
+    created_at: new Date().toISOString(),
+  };
+  const updated = updateLocalListing(listingId, (item) => {
+    const images = [...(item.images || []), newImg];
+    return {
+      ...item,
+      images,
+      primary_image_url: isPrimary || !item.primary_image_url ? dataUrl : item.primary_image_url,
+    };
+  });
+  return updated ? newImg : null;
+}
+
+export async function uploadListingImage(
+  listingId: number,
+  file: File,
+  isPrimary: boolean,
+  token?: string,
+  order: number = 0
+) {
+  const isLocal = getLocalListings().some((i) => i.id === listingId);
+  if (isLocal || isLocalhostBackendOnRemoteOrigin()) {
+    return await attachImageLocally(listingId, file, isPrimary, order);
+  }
+
   const formData = new FormData();
   formData.append("image", file);
   formData.append("is_primary", String(isPrimary));
-  formData.append("order", "0");
+  formData.append("order", String(order));
 
-  const res = await fetch(`${API_BASE}/api/listings/${listingId}/upload_image/`, {
-    method: "POST",
-    headers: {
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: formData,
-  });
-  return await res.json();
+  try {
+    const res = await fetch(`${API_BASE}/api/listings/${listingId}/upload_image/`, {
+      method: "POST",
+      headers: {
+        ...(!isPlaceholderToken(token) ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: formData,
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || errData.detail || `Failed to upload image: ${res.status}`);
+    }
+    return await res.json();
+  } catch (err) {
+    if (isNetworkFetchError(err)) {
+      return await attachImageLocally(listingId, file, isPrimary, order);
+    }
+    throw err;
+  }
 }
 
 export async function fetchCategories(): Promise<Category[]> {
+  if (isLocalhostBackendOnRemoteOrigin()) {
+    return FALLBACK_CATEGORIES;
+  }
   try {
     const res = await fetch(`${API_BASE}/api/categories/`, { cache: "no-store" });
     if (res.ok) {
